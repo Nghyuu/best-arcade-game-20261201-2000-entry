@@ -1,340 +1,626 @@
-// The painter: one canvas, a fixed 960x640 field scaled to the window, neon
-// bricks and paddle, particles, the HUD (score top centre, wave beside it,
-// lives as hearts top right) and the title / pause / game-over overlays.
-import { BALL, FIELD, FONT, HUD_HEIGHT, LASER, PADDLE, POWERUPS } from './config.js';
+// VEIN RUSH — render.js
+// Every pixel of the game, drawn with canvas paths: no images, no emoji
+// (emoji render as tofu boxes in this VM's Chromium). The mine is warm and
+// high-contrast: dark rock, timber supports, lantern glow, gold on steel.
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
+import { CONFIG, clamp, mulberry32 } from './config.js';
 
-function hearts(ctx, lives, x, y) {
-  ctx.save();
-  ctx.fillStyle = '#ff5d73';
-  ctx.shadowColor = '#ff5d73';
-  ctx.shadowBlur = 10;
-  for (let i = 0; i < lives; i += 1) {
-    const hx = x + i * 26;
-    ctx.beginPath();
-    ctx.moveTo(hx + 8, y + 6);
-    ctx.bezierCurveTo(hx + 8, y, hx, y, hx, y + 5);
-    ctx.bezierCurveTo(hx, y + 11, hx + 8, y + 15, hx + 8, y + 18);
-    ctx.bezierCurveTo(hx + 8, y + 15, hx + 16, y + 11, hx + 16, y + 5);
-    ctx.bezierCurveTo(hx + 16, y, hx + 8, y, hx + 8, y + 6);
-    ctx.fill();
+const TAU = Math.PI * 2;
+
+// Deterministic rock texture: blobs placed once per tile, scrolled by the game.
+function makeRockBlobs(seed, count) {
+  const rng = mulberry32(seed);
+  const blobs = [];
+  for (let i = 0; i < count; i++) {
+    blobs.push({
+      x: rng(), // fraction of width
+      y: rng(), // fraction of tile height
+      r: 14 + rng() * 42,
+      shade: rng(),
+    });
   }
-  ctx.restore();
+  return blobs;
 }
 
-function drawPanel(ctx, x, y, w, h) {
-  ctx.save();
-  ctx.fillStyle = 'rgba(8, 12, 24, 0.82)';
-  ctx.strokeStyle = 'rgba(79, 195, 247, 0.55)';
-  ctx.lineWidth = 2;
-  ctx.shadowColor = '#4fc3f7';
-  ctx.shadowBlur = 18;
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, 14);
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-function centreText(ctx, text, y, size, color, glow) {
-  ctx.save();
-  ctx.font = `800 ${size}px ${FONT}`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = color;
-  if (glow) {
-    ctx.shadowColor = glow;
-    ctx.shadowBlur = 16;
+export class Renderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.particles = [];
+    this.rockBlobs = makeRockBlobs(1337, 46);
+    this.tileH = 640;
+    this.time = 0;
+    // Pre-rendered scrolling tiles (built once per canvas size). Painting a
+    // full-screen gradient plus dozens of blobs every frame is far too slow
+    // under software rendering; two drawImage calls are not.
+    this.bgTile = null;
+    this.bgTileH = 960; // 3 x the 320 px timber-beam spacing, so beams tile
+    this.lanternTile = null;
+    this.lanternTileH = 860; // 2 x the 430 px lantern spacing, so lanterns tile
+    this.tiledFor = '';
   }
-  ctx.fillText(text, FIELD.width / 2, y);
-  ctx.restore();
-}
 
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
-
-  function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(canvas.clientWidth * dpr);
-    canvas.height = Math.floor(canvas.clientHeight * dpr);
+  /** Resize the canvas to the window and return the layout for this size. */
+  layout() {
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    const s = Math.min(W / CONFIG.refWidth, H / CONFIG.refHeight);
+    const railXs = CONFIG.railXs.map((f) => f * W);
+    return { W, H, s, railXs, cartY: H - CONFIG.cartYFromBottom * s };
   }
-  resize();
-  window.addEventListener('resize', resize);
 
-  function drawBackground(t) {
-    const g = ctx.createLinearGradient(0, 0, 0, FIELD.height);
-    g.addColorStop(0, '#0b1026');
-    g.addColorStop(0.55, '#131a3a');
-    g.addColorStop(1, '#0a0d1d');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    // Faint starfield, drifting slowly with time.
-    ctx.save();
-    ctx.fillStyle = 'rgba(255,255,255,0.5)';
-    for (let i = 0; i < 46; i += 1) {
-      const sx = (i * 173 + 41) % FIELD.width;
-      const sy = ((i * 97 + 13) % FIELD.height + t * (4 + (i % 5))) % FIELD.height;
-      ctx.globalAlpha = 0.12 + ((i * 7) % 10) / 40;
-      ctx.fillRect(sx, sy, 2, 2);
+  _buildTiles(lay) {
+    const key = `${lay.W}x${lay.H}`;
+    if (this.tiledFor === key) return;
+    this.tiledFor = key;
+    const { W, H } = lay;
+    const wallW = Math.max(34, W * 0.055);
+
+    // Background tile: symmetric vertical gradient (dark at both edges so
+    // the seam is invisible), rock blobs, side walls, timber beams.
+    const bg = document.createElement('canvas');
+    bg.width = W;
+    bg.height = this.bgTileH;
+    const b = bg.getContext('2d');
+    const g = b.createLinearGradient(0, 0, 0, this.bgTileH);
+    g.addColorStop(0, CONFIG.colors.rockDark);
+    g.addColorStop(0.5, CONFIG.colors.rockMid);
+    g.addColorStop(1, CONFIG.colors.rockDark);
+    b.fillStyle = g;
+    b.fillRect(0, 0, W, this.bgTileH);
+    for (const blob of this.rockBlobs) {
+      b.fillStyle = blob.shade < 0.5 ? 'rgba(0,0,0,0.16)' : 'rgba(255,190,90,0.045)';
+      b.beginPath();
+      b.ellipse(blob.x * W, blob.y * this.bgTileH, blob.r, blob.r * 0.62, 0, 0, TAU);
+      b.fill();
     }
-    ctx.restore();
-    // Horizon grid glow at the bottom of the field.
-    ctx.save();
-    ctx.strokeStyle = 'rgba(79, 195, 247, 0.14)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x <= FIELD.width; x += 60) {
-      ctx.beginPath();
-      ctx.moveTo(x, FIELD.height - 46);
-      ctx.lineTo(FIELD.width / 2 + (x - FIELD.width / 2) * 0.4, FIELD.height);
-      ctx.stroke();
+    for (const side of [0, 1]) {
+      const x0 = side === 0 ? 0 : W - wallW;
+      b.fillStyle = '#170f09';
+      b.fillRect(x0, 0, wallW, this.bgTileH);
+      b.fillStyle = 'rgba(255,170,60,0.05)';
+      b.fillRect(side === 0 ? wallW - 6 : W - wallW, 0, 6, this.bgTileH);
     }
-    ctx.restore();
-  }
-
-  function drawHud(s, best) {
-    ctx.save();
-    ctx.fillStyle = 'rgba(6, 9, 20, 0.85)';
-    ctx.fillRect(0, 0, FIELD.width, HUD_HEIGHT);
-    ctx.strokeStyle = 'rgba(79, 195, 247, 0.4)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(0, HUD_HEIGHT);
-    ctx.lineTo(FIELD.width, HUD_HEIGHT);
-    ctx.stroke();
-    ctx.textBaseline = 'middle';
-    // Score, top centre, big.
-    ctx.font = `800 30px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#ffffff';
-    ctx.shadowColor = '#4fc3f7';
-    ctx.shadowBlur = 12;
-    ctx.fillText(`SCORE ${String(s.score).padStart(6, '0')}`, FIELD.width / 2, 26);
-    ctx.shadowBlur = 0;
-    // Wave, left.
-    ctx.font = `700 20px ${FONT}`;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f2e14c';
-    ctx.fillText(`WAVE ${s.wave}`, 20, 26);
-    // Combo multiplier, under the wave.
-    if (s.multiplier > 1) {
-      ctx.fillStyle = '#ff9f43';
-      ctx.font = `700 15px ${FONT}`;
-      ctx.fillText(`COMBO x${s.multiplier}`, 20, 46);
+    for (let y = 0; y < this.bgTileH; y += 320) {
+      b.fillStyle = CONFIG.colors.timber;
+      b.fillRect(wallW - 10, y, W - 2 * (wallW - 10), 16);
+      b.fillStyle = CONFIG.colors.timberDark;
+      b.fillRect(wallW - 10, y + 12, W - 2 * (wallW - 10), 4);
     }
-    // Best, right of centre-left? Keep best small under the score.
-    ctx.font = `600 13px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#8b93a3';
-    ctx.fillText(`BEST ${best}`, FIELD.width / 2, 48);
-    // Lives as hearts, top right corner.
-    hearts(ctx, s.lives, FIELD.width - 24 - Math.max(s.lives, 1) * 26, 14);
-    ctx.font = `700 13px ${FONT}`;
-    ctx.textAlign = 'right';
-    ctx.fillStyle = '#8b93a3';
-    ctx.fillText('LIVES', FIELD.width - 24 - Math.max(s.lives, 1) * 26 - 8, 26);
-    ctx.restore();
-  }
+    this.bgTile = bg;
 
-  function drawBricks(s) {
-    for (const b of s.bricks) {
-      if (!b.alive) continue;
-      ctx.save();
-      ctx.fillStyle = b.color;
-      ctx.globalAlpha = b.maxHp > 1 && b.hp === 1 ? 0.55 : 1;
-      ctx.shadowColor = b.color;
-      ctx.shadowBlur = 12;
-      ctx.beginPath();
-      ctx.roundRect(b.x, b.y, b.w, b.h, 5);
-      ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = 'rgba(255,255,255,0.35)';
-      ctx.fillRect(b.x + 3, b.y + 3, b.w - 6, 5);
-      if (b.maxHp > 1) {
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.roundRect(b.x + 2, b.y + 2, b.w - 4, b.h - 4, 4);
-        ctx.stroke();
+    // Lantern tile: glow sprites + lantern bodies, two per tile.
+    const lt = document.createElement('canvas');
+    lt.width = W;
+    lt.height = this.lanternTileH;
+    const l = lt.getContext('2d');
+    for (let y = 0; y < this.lanternTileH; y += 430) {
+      for (const x of [wallW + 26, W - wallW - 26]) {
+        const glow = l.createRadialGradient(x, y, 4, x, y, 110);
+        glow.addColorStop(0, 'rgba(255,179,71,0.34)');
+        glow.addColorStop(1, 'rgba(255,179,71,0)');
+        l.fillStyle = glow;
+        l.beginPath();
+        l.arc(x, y, 110, 0, TAU);
+        l.fill();
+        l.fillStyle = '#8a6d1f';
+        l.fillRect(x - 9, y - 16, 18, 5);
+        l.fillStyle = '#ffd76a';
+        l.beginPath();
+        l.roundRect(x - 8, y - 11, 16, 20, 4);
+        l.fill();
+        l.fillStyle = '#5d4212';
+        l.fillRect(x - 9, y + 9, 18, 5);
       }
-      ctx.restore();
     }
+    this.lanternTile = lt;
   }
 
-  function drawPaddle(s) {
-    const p = s.paddle;
+  // ---------------------------------------------------------- background
+
+  drawBackground(lay, scroll) {
+    this._buildTiles(lay);
+    const { ctx } = this;
+    const { W, H } = lay;
+    const off = scroll % this.bgTileH;
+    ctx.drawImage(this.bgTile, 0, off - this.bgTileH);
+    ctx.drawImage(this.bgTile, 0, off);
+    if (off + this.bgTileH < H) ctx.drawImage(this.bgTile, 0, off + this.bgTileH);
+  }
+
+  drawLanterns(lay, scroll, t) {
+    const { ctx } = this;
+    const { W, H } = lay;
+    const off = scroll % this.lanternTileH;
+    const flicker = 0.86 + 0.14 * Math.sin(t * 7);
     ctx.save();
-    const g = ctx.createLinearGradient(p.x, 0, p.x + p.width, 0);
-    g.addColorStop(0, '#4fc3f7');
-    g.addColorStop(0.5, '#a06bff');
-    g.addColorStop(1, '#ff7ad9');
-    ctx.fillStyle = g;
-    ctx.shadowColor = '#a06bff';
-    ctx.shadowBlur = 16;
+    ctx.globalAlpha = flicker;
+    ctx.drawImage(this.lanternTile, 0, off - this.lanternTileH);
+    ctx.drawImage(this.lanternTile, 0, off);
+    if (off + this.lanternTileH < H) ctx.drawImage(this.lanternTile, 0, off + this.lanternTileH);
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------- track
+
+  drawRails(lay, scroll) {
+    const { ctx } = this;
+    const { W, H, s, railXs } = lay;
+    const tieGap = 52 * s;
+    const tieOff = scroll % tieGap;
+    // Wooden ties under all three rails.
+    ctx.fillStyle = CONFIG.colors.tie;
+    for (let y = -tieGap + tieOff; y < H + tieGap; y += tieGap) {
+      ctx.fillRect(railXs[0] - 74 * s, y, (railXs[2] - railXs[0]) + 148 * s, 12 * s);
+    }
+    // Steel rails: two bright lines per rail with a dark bed between.
+    for (const x of railXs) {
+      ctx.fillStyle = '#241a10';
+      ctx.fillRect(x - 26 * s, 0, 52 * s, H);
+      for (const dx of [-16, 16]) {
+        ctx.fillStyle = CONFIG.colors.railDark;
+        ctx.fillRect(x + dx * s - 4 * s, 0, 8 * s, H);
+        ctx.fillStyle = CONFIG.colors.railSteel;
+        ctx.fillRect(x + dx * s - 4 * s, 0, 4 * s, H);
+      }
+    }
+    // A faint gold glint line down the middle rail, for depth.
+    ctx.fillStyle = 'rgba(245,179,1,0.10)';
+    ctx.fillRect(railXs[1] - 1.5 * s, 0, 3 * s, H);
+  }
+
+  drawGap(lay, e) {
+    const { ctx } = this;
+    const { s, railXs } = lay;
+    const x = railXs[e.rail];
+    const y = e.y;
+    const h = e.len * s;
+    // The pit: near-black with jagged rock edges.
+    ctx.fillStyle = '#050302';
     ctx.beginPath();
-    ctx.roundRect(p.x, PADDLE.y, p.width, PADDLE.height, 7);
+    ctx.moveTo(x - 34 * s, y);
+    for (let i = 0; i <= 6; i++) {
+      ctx.lineTo(x - 34 * s + (i % 2 === 0 ? 0 : 7 * s), y + (h / 6) * i);
+    }
+    ctx.lineTo(x + 34 * s, y + h);
+    for (let i = 6; i >= 0; i--) {
+      ctx.lineTo(x + 34 * s - (i % 2 === 0 ? 0 : 7 * s), y + (h / 6) * i);
+    }
+    ctx.closePath();
     ctx.fill();
-    ctx.shadowBlur = 0;
+    // Warning chevrons above the pit.
+    ctx.fillStyle = CONFIG.colors.danger;
+    for (let i = 0; i < 3; i++) {
+      const cy = y - 14 * s - i * 16 * s;
+      ctx.beginPath();
+      ctx.moveTo(x - 18 * s, cy);
+      ctx.lineTo(x, cy + 10 * s);
+      ctx.lineTo(x + 18 * s, cy);
+      ctx.lineTo(x + 18 * s, cy + 7 * s);
+      ctx.lineTo(x, cy + 17 * s);
+      ctx.lineTo(x - 18 * s, cy + 7 * s);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // Broken rail stubs at the pit's edges.
+    ctx.fillStyle = CONFIG.colors.railSteel;
+    ctx.fillRect(x - 20 * s, y - 8 * s, 8 * s, 8 * s);
+    ctx.fillRect(x + 12 * s, y - 8 * s, 8 * s, 8 * s);
+    ctx.fillRect(x - 20 * s, y + h, 8 * s, 8 * s);
+    ctx.fillRect(x + 12 * s, y + h, 8 * s, 8 * s);
+  }
+
+  drawNugget(lay, e, t) {
+    const { ctx } = this;
+    const { s, railXs } = lay;
+    const x = railXs[e.rail];
+    const y = e.y;
+    const golden = e.kind === 'golden';
+    const r = (golden ? 20 : 14) * s;
+    if (golden) {
+      const glow = ctx.createRadialGradient(x, y, 2, x, y, r * 2.6);
+      glow.addColorStop(0, 'rgba(255,217,77,0.55)');
+      glow.addColorStop(1, 'rgba(255,217,77,0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 2.6, 0, TAU);
+      ctx.fill();
+    }
+    // Irregular gold lump: a lumpy polygon with facet lines.
+    const pts = [];
+    const n = 7;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * TAU - Math.PI / 2;
+      const rr = r * (0.82 + 0.28 * Math.abs(Math.sin(i * 2.7 + 1.3)));
+      pts.push([x + Math.cos(a) * rr, y + Math.sin(a) * rr]);
+    }
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < n; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = golden ? CONFIG.colors.goldLight : CONFIG.colors.gold;
+    ctx.fill();
+    ctx.strokeStyle = CONFIG.colors.goldDark;
+    ctx.lineWidth = 2 * s;
+    ctx.stroke();
+    // Facet highlight.
     ctx.fillStyle = 'rgba(255,255,255,0.5)';
-    ctx.fillRect(p.x + 6, PADDLE.y + 2, p.width - 12, 3);
-    // Laser cannons while the laser power-up lasts.
-    if (s.time < p.laserUntil) {
-      ctx.fillStyle = '#ff5d73';
-      ctx.fillRect(p.x + 10, PADDLE.y - 8, 8, 8);
-      ctx.fillRect(p.x + p.width - 18, PADDLE.y - 8, 8, 8);
+    ctx.beginPath();
+    ctx.ellipse(x - r * 0.25, y - r * 0.3, r * 0.34, r * 0.2, -0.5, 0, TAU);
+    ctx.fill();
+    // Sparkle.
+    const tw = 0.5 + 0.5 * Math.sin(t * 6 + e.y * 0.02);
+    ctx.fillStyle = `rgba(255,255,255,${0.35 + 0.55 * tw})`;
+    this._star(x + r * 0.55, y - r * 0.55, 5 * s * (0.7 + tw * 0.5));
+    if (golden) this._star(x - r * 0.6, y + r * 0.5, 4 * s);
+  }
+
+  _star(x, y, r) {
+    const { ctx } = this;
+    ctx.beginPath();
+    ctx.moveTo(x, y - r);
+    ctx.lineTo(x + r * 0.28, y - r * 0.28);
+    ctx.lineTo(x + r, y);
+    ctx.lineTo(x + r * 0.28, y + r * 0.28);
+    ctx.lineTo(x, y + r);
+    ctx.lineTo(x - r * 0.28, y + r * 0.28);
+    ctx.lineTo(x - r, y);
+    ctx.lineTo(x - r * 0.28, y - r * 0.28);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  drawBoulder(lay, e) {
+    const { ctx } = this;
+    const { s, railXs } = lay;
+    const x = railXs[e.rail];
+    const y = e.y;
+    const r = 26 * s;
+    const pts = [];
+    const n = 9;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * TAU;
+      const rr = r * (0.8 + 0.3 * Math.abs(Math.sin(i * 1.9 + 0.7)));
+      pts.push([x + Math.cos(a) * rr, y + Math.sin(a) * rr * 0.92]);
     }
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < n; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = CONFIG.colors.boulder;
+    ctx.fill();
+    ctx.strokeStyle = CONFIG.colors.boulderDark;
+    ctx.lineWidth = 3 * s;
+    ctx.stroke();
+    // Cracks and shading.
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    ctx.lineWidth = 2 * s;
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.5, y - r * 0.2);
+    ctx.lineTo(x - r * 0.1, y + r * 0.1);
+    ctx.lineTo(x + r * 0.3, y - r * 0.05);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.14)';
+    ctx.beginPath();
+    ctx.ellipse(x - r * 0.3, y - r * 0.35, r * 0.36, r * 0.2, -0.4, 0, TAU);
+    ctx.fill();
+  }
+
+  // ---------------------------------------------------------- cart
+
+  drawCart(lay, cartX, cartY, opts) {
+    const { ctx } = this;
+    const { s } = lay;
+    const { invulnerable, crashed, time } = opts;
+    const blink = invulnerable > 0 && Math.floor(time * 12) % 2 === 0;
+    ctx.save();
+    ctx.translate(cartX, cartY);
+    if (crashed) ctx.rotate(0.28);
+    if (blink) ctx.globalAlpha = 0.35;
+    const w = 92 * s;
+    const h = 56 * s;
+    // Headlamp beam up the track.
+    const beam = ctx.createLinearGradient(0, -h / 2, 0, -260 * s);
+    beam.addColorStop(0, 'rgba(255,200,90,0.28)');
+    beam.addColorStop(1, 'rgba(255,200,90,0)');
+    ctx.fillStyle = beam;
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.22, -h / 2);
+    ctx.lineTo(w * 0.22, -h / 2);
+    ctx.lineTo(w * 0.62, -260 * s);
+    ctx.lineTo(-w * 0.62, -260 * s);
+    ctx.closePath();
+    ctx.fill();
+    // Body: chunky iron tub with gold trim.
+    ctx.fillStyle = CONFIG.colors.cartBody;
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, -h / 2 + 8 * s);
+    ctx.lineTo(w / 2, -h / 2 + 8 * s);
+    ctx.lineTo(w / 2 - 8 * s, h / 2 - 6 * s);
+    ctx.lineTo(-w / 2 + 8 * s, h / 2 - 6 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = CONFIG.colors.cartTrim;
+    ctx.lineWidth = 3 * s;
+    ctx.stroke();
+    // Gold ore piled in the tub.
+    ctx.fillStyle = CONFIG.colors.gold;
+    ctx.beginPath();
+    ctx.moveTo(-w / 2 + 12 * s, -h / 2 + 8 * s);
+    ctx.lineTo(-w * 0.22, -h / 2 - 12 * s);
+    ctx.lineTo(0, -h / 2 + 2 * s);
+    ctx.lineTo(w * 0.22, -h / 2 - 14 * s);
+    ctx.lineTo(w / 2 - 12 * s, -h / 2 + 8 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.beginPath();
+    ctx.arc(-w * 0.2, -h / 2 - 6 * s, 5 * s, 0, TAU);
+    ctx.arc(w * 0.22, -h / 2 - 8 * s, 4 * s, 0, TAU);
+    ctx.fill();
+    // Wheels.
+    for (const dx of [-w * 0.3, w * 0.3]) {
+      ctx.fillStyle = '#14100c';
+      ctx.beginPath();
+      ctx.arc(dx, h / 2 + 2 * s, 11 * s, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = '#8b939e';
+      ctx.beginPath();
+      ctx.arc(dx, h / 2 + 2 * s, 4.5 * s, 0, TAU);
+      ctx.fill();
+    }
+    // Little front lamp.
+    ctx.fillStyle = '#ffd76a';
+    ctx.beginPath();
+    ctx.arc(0, -h / 2 - 2 * s, 6 * s, 0, TAU);
+    ctx.fill();
     ctx.restore();
   }
 
-  function drawBalls(s) {
-    for (const b of s.balls) {
-      ctx.save();
-      ctx.fillStyle = '#ffffff';
-      ctx.shadowColor = '#4fc3f7';
-      ctx.shadowBlur = 14;
-      ctx.beginPath();
-      ctx.arc(b.x, b.y, BALL.radius, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = '#bfe9ff';
-      ctx.beginPath();
-      ctx.arc(b.x - 2.5, b.y - 2.5, 3, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+  // ---------------------------------------------------------- particles
+
+  burst(x, y, n, color, speed) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * TAU;
+      const v = speed * (0.4 + Math.random() * 0.8);
+      this.particles.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v - 60,
+        life: 0.5 + Math.random() * 0.5,
+        max: 1,
+        r: 2 + Math.random() * 4,
+        color,
+      });
     }
   }
 
-  function drawPowerups(s) {
-    for (const up of s.powerups) {
-      const def = POWERUPS.kinds[up.kind];
-      if (!def) continue;
-      ctx.save();
-      ctx.translate(up.x, up.y);
-      ctx.fillStyle = def.color;
-      ctx.shadowColor = def.color;
-      ctx.shadowBlur = 12;
-      ctx.beginPath();
-      ctx.arc(0, 0, POWERUPS.radius, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = '#10131f';
-      ctx.font = `800 15px ${FONT}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(up.kind, 0, 1);
-      ctx.restore();
+  sparks(x, y, n) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * TAU;
+      const v = 60 + Math.random() * 160;
+      this.particles.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        life: 0.25 + Math.random() * 0.3,
+        max: 0.55,
+        r: 1.5 + Math.random() * 2.5,
+        color: '#ffd94d',
+      });
     }
   }
 
-  function drawBolts(s) {
+  updateParticles(dt) {
+    for (const p of this.particles) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 320 * dt;
+      p.life -= dt;
+    }
+    this.particles = this.particles.filter((p) => p.life > 0);
+  }
+
+  drawParticles() {
+    const { ctx } = this;
+    for (const p of this.particles) {
+      ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------------------------------------------------------- HUD
+
+  _miniCart(x, y, s) {
+    const { ctx } = this;
     ctx.save();
-    ctx.fillStyle = '#ffe14c';
-    ctx.shadowColor = '#ffe14c';
-    ctx.shadowBlur = 10;
-    for (const bolt of s.bolts) {
-      ctx.beginPath();
-      ctx.roundRect(bolt.x, bolt.y, LASER.width, LASER.height, 2);
-      ctx.fill();
-    }
+    ctx.translate(x, y);
+    ctx.fillStyle = CONFIG.colors.cartBody;
+    ctx.beginPath();
+    ctx.moveTo(-14 * s, -6 * s);
+    ctx.lineTo(14 * s, -6 * s);
+    ctx.lineTo(10 * s, 8 * s);
+    ctx.lineTo(-10 * s, 8 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = CONFIG.colors.cartTrim;
+    ctx.lineWidth = 2 * s;
+    ctx.stroke();
+    ctx.fillStyle = CONFIG.colors.gold;
+    ctx.beginPath();
+    ctx.moveTo(-10 * s, -6 * s);
+    ctx.lineTo(-4 * s, -12 * s);
+    ctx.lineTo(0, -7 * s);
+    ctx.lineTo(5 * s, -13 * s);
+    ctx.lineTo(10 * s, -6 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#14100c';
+    ctx.beginPath();
+    ctx.arc(-8 * s, 10 * s, 4 * s, 0, TAU);
+    ctx.arc(8 * s, 10 * s, 4 * s, 0, TAU);
+    ctx.fill();
     ctx.restore();
   }
 
-  function drawEffects(s) {
-    for (const pt of s.particles) {
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
-      ctx.fillStyle = pt.color;
-      ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
-      ctx.restore();
-    }
-    ctx.save();
-    ctx.font = `800 15px ${FONT}`;
+  drawHUD(lay, track, muted) {
+    const { ctx } = this;
+    const { W, H, s } = lay;
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (const f of s.floats) {
-      ctx.globalAlpha = Math.max(0, f.life / 0.9);
-      ctx.fillStyle = f.color;
-      ctx.fillText(f.text, f.x, f.y);
+    ctx.textBaseline = 'top';
+    // Score, top centre, big gold numerals.
+    ctx.font = `bold ${Math.round(44 * s)}px "Arial Black", Arial, sans-serif`;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillText(String(track.score), W / 2 + 3, 12 * s + 3);
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.fillText(String(track.score), W / 2, 12 * s);
+    ctx.font = `bold ${Math.round(15 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText('S C O R E', W / 2, 60 * s);
+    // Combo meter under the score.
+    if (track.combo > 1) {
+      const bw = 150 * s;
+      const bx = W / 2 - bw / 2;
+      const by = 84 * s;
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(bx - 2, by - 2, bw + 4, 16 * s + 4);
+      ctx.fillStyle = '#3a2a12';
+      ctx.fillRect(bx, by, bw, 16 * s);
+      ctx.fillStyle = CONFIG.colors.gold;
+      ctx.fillRect(bx, by, bw * (track.combo / CONFIG.maxCombo), 16 * s);
+      ctx.fillStyle = '#fff3c4';
+      ctx.font = `bold ${Math.round(13 * s)}px Arial, sans-serif`;
+      ctx.fillText(`COMBO x${track.combo}`, W / 2, by + 1.5 * s);
     }
-    ctx.restore();
+    // Lives, top left, as mine-cart icons.
+    ctx.textAlign = 'left';
+    ctx.font = `bold ${Math.round(15 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText('LIVES', 18 * s, 14 * s);
+    for (let i = 0; i < track.lives; i++) {
+      this._miniCart(38 * s + i * 44 * s, 52 * s, s);
+    }
+    // Wave and depth, top right.
+    ctx.textAlign = 'right';
+    ctx.font = `bold ${Math.round(22 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.fillText(`WAVE ${track.wave}`, W - 18 * s, 12 * s);
+    ctx.font = `bold ${Math.round(15 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText(`${Math.floor(track.depth)} m DEEP`, W - 18 * s, 42 * s);
+    if (muted) {
+      ctx.textAlign = 'left';
+      ctx.font = `bold ${Math.round(13 * s)}px Arial, sans-serif`;
+      ctx.fillStyle = 'rgba(255,233,176,0.6)';
+      ctx.fillText('MUTED (M)', 18 * s, H - 26 * s);
+    }
   }
 
-  function drawTitle(s, best) {
-    drawPanel(ctx, 180, 150, 600, 330);
-    centreText(ctx, 'NEON BREAKER', 205, 52, '#ffffff', '#a06bff');
-    centreText(ctx, 'SMASH THE WALL. CATCH THE POWER-UPS.', 255, 17, '#4fc3f7', null);
-    ctx.save();
-    ctx.font = `600 17px ${FONT}`;
+  _panel(lay, w, h) {
+    const { ctx } = this;
+    const { W, H, s } = lay;
+    const x = (W - w) / 2;
+    const y = (H - h) / 2;
+    ctx.fillStyle = 'rgba(10,6,3,0.82)';
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 18 * s);
+    ctx.fill();
+    ctx.strokeStyle = CONFIG.colors.gold;
+    ctx.lineWidth = 3 * s;
+    ctx.stroke();
+    return { x, y };
+  }
+
+  drawTitle(lay) {
+    const { ctx } = this;
+    const { W, s } = lay;
+    const p = this._panel(lay, 620 * s, 400 * s);
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#dfe6f2';
-    ctx.fillText('Move: mouse or ← → arrow keys', FIELD.width / 2, 300);
-    ctx.fillText('Launch ball & fire laser: Space or click', FIELD.width / 2, 328);
-    ctx.fillText('Pause: P or Esc — Restart: R', FIELD.width / 2, 356);
-    ctx.fillStyle = '#ff9f43';
-    ctx.font = `700 17px ${FONT}`;
-    ctx.fillText('W wide  •  M multi-ball  •  L laser  •  S slow  •  + extra life', FIELD.width / 2, 396);
-    ctx.fillStyle = '#8b93a3';
-    ctx.font = `600 15px ${FONT}`;
-    if (best > 0) ctx.fillText(`BEST SCORE ${best}`, FIELD.width / 2, 432);
-    ctx.restore();
-    centreText(ctx, 'PRESS SPACE OR CLICK TO PLAY', 512, 22, '#f2e14c', '#f2e14c');
-  }
-
-  function drawPaused() {
-    drawPanel(ctx, 300, 240, 360, 130);
-    centreText(ctx, 'PAUSED', 285, 36, '#ffffff', '#4fc3f7');
-    centreText(ctx, 'Press P or click to resume', 335, 16, '#8b93a3', null);
-  }
-
-  function drawOver(s, best) {
-    drawPanel(ctx, 210, 170, 540, 300);
-    centreText(ctx, 'GAME OVER', 225, 52, '#ff5d73', '#ff5d73');
-    centreText(ctx, `FINAL SCORE  ${s.score}`, 295, 30, '#ffffff', '#4fc3f7');
-    centreText(ctx, `WAVE REACHED  ${s.wave}`, 335, 20, '#f2e14c', null);
-    centreText(ctx, best > 0 ? `BEST  ${best}` : 'NO BEST YET — PLAY AGAIN!', 372, 18, '#8b93a3', null);
-    centreText(ctx, 'PRESS R OR CLICK TO PLAY AGAIN', 430, 20, '#f2e14c', '#f2e14c');
-  }
-
-  function drawBanner(s) {
-    if (!s.banner || s.time > s.bannerUntil) return;
-    ctx.save();
-    ctx.font = `800 44px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
+    ctx.textBaseline = 'top';
+    ctx.font = `bold ${Math.round(64 * s)}px "Arial Black", Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.fillText('VEIN RUSH', W / 2, p.y + 34 * s);
+    ctx.font = `bold ${Math.round(20 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText('A mine-cart rail runner', W / 2, p.y + 116 * s);
+    ctx.font = `${Math.round(17 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = '#e8c98a';
+    ctx.fillText('Ride the rails. Grab the gold. Dodge the boulders.', W / 2, p.y + 152 * s);
+    ctx.fillText('Mind the gaps — a missing rail means a long fall.', W / 2, p.y + 178 * s);
+    ctx.font = `bold ${Math.round(17 * s)}px Arial, sans-serif`;
     ctx.fillStyle = '#ffffff';
-    ctx.shadowColor = '#ff7ad9';
-    ctx.shadowBlur = 24;
-    ctx.globalAlpha = 0.95;
-    ctx.fillText(s.banner, FIELD.width / 2, 330);
-    ctx.restore();
+    ctx.fillText('LEFT / RIGHT or A / D — switch rails', W / 2, p.y + 228 * s);
+    ctx.fillText('MOUSE — move or click to steer', W / 2, p.y + 254 * s);
+    ctx.fillText('P — pause      R — restart', W / 2, p.y + 280 * s);
+    ctx.font = `bold ${Math.round(24 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.gold;
+    const pulse = 0.7 + 0.3 * Math.sin(this.time * 4);
+    ctx.globalAlpha = pulse;
+    ctx.fillText('CLICK OR PRESS ENTER TO RIDE', W / 2, p.y + 330 * s);
+    ctx.globalAlpha = 1;
   }
 
-  function draw(s, screen, best) {
-    const scale = Math.min(canvas.width / FIELD.width, canvas.height / FIELD.height);
-    const ox = (canvas.width - FIELD.width * scale) / 2;
-    const oy = (canvas.height - FIELD.height * scale) / 2;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#05070f';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    const sx = s.shake ? (Math.random() - 0.5) * s.shake : 0;
-    const sy = s.shake ? (Math.random() - 0.5) * s.shake : 0;
-    ctx.setTransform(scale, 0, 0, scale, ox + sx * scale, oy + sy * scale);
-    drawBackground(s.time);
-    drawBricks(s);
-    drawPowerups(s);
-    drawBolts(s);
-    drawPaddle(s);
-    drawBalls(s);
-    drawEffects(s);
-    drawHud(s, best);
-    if (screen === SCREEN_TITLE) drawTitle(s, best);
-    else if (screen === SCREEN_PAUSED) drawPaused();
-    else if (screen === SCREEN_OVER) drawOver(s, best);
-    else if (s.banner) drawBanner(s);
+  drawPause(lay) {
+    const { ctx } = this;
+    const { W, s } = lay;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, lay.W, lay.H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.font = `bold ${Math.round(48 * s)}px "Arial Black", Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.fillText('PAUSED', W / 2, lay.H / 2 - 60 * s);
+    ctx.font = `${Math.round(18 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText('Press P to keep riding', W / 2, lay.H / 2 + 10 * s);
   }
 
-  return { draw, resize };
+  drawGameOver(lay, track) {
+    const { ctx } = this;
+    const { W, s } = lay;
+    const p = this._panel(lay, 620 * s, 380 * s);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.font = `bold ${Math.round(52 * s)}px "Arial Black", Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.danger;
+    ctx.fillText('GAME OVER', W / 2, p.y + 30 * s);
+    ctx.font = `${Math.round(19 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText('The cart ran out of track.', W / 2, p.y + 104 * s);
+    ctx.font = `bold ${Math.round(22 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('FINAL SCORE', W / 2, p.y + 150 * s);
+    ctx.font = `bold ${Math.round(56 * s)}px "Arial Black", Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.fillText(String(track.score), W / 2, p.y + 182 * s);
+    ctx.font = `bold ${Math.round(20 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText(`Deepest wave reached: WAVE ${track.wave}`, W / 2, p.y + 258 * s);
+    ctx.fillText(`${Math.floor(track.depth)} m deep into the mine`, W / 2, p.y + 288 * s);
+    ctx.font = `bold ${Math.round(22 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.gold;
+    const pulse = 0.7 + 0.3 * Math.sin(this.time * 4);
+    ctx.globalAlpha = pulse;
+    ctx.fillText('PRESS R OR CLICK TO RIDE AGAIN', W / 2, p.y + 330 * s);
+    ctx.globalAlpha = 1;
+  }
+
+  drawWaveBanner(lay, wave) {
+    const { ctx } = this;
+    const { W, H, s } = lay;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `bold ${Math.round(40 * s)}px "Arial Black", Arial, sans-serif`;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillText(`WAVE ${wave}`, W / 2 + 3, H * 0.32 + 3);
+    ctx.fillStyle = CONFIG.colors.goldLight;
+    ctx.fillText(`WAVE ${wave}`, W / 2, H * 0.32);
+    ctx.font = `bold ${Math.round(18 * s)}px Arial, sans-serif`;
+    ctx.fillStyle = CONFIG.colors.text;
+    ctx.fillText('Faster. Busier. Deeper.', W / 2, H * 0.32 + 34 * s);
+  }
 }
