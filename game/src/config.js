@@ -1,80 +1,69 @@
-// config.js — every tuning number for STAR SALVAGE, in one place.
-// Change a value here and the whole game retunes; no other file holds magic numbers.
+// NEON BREAKER — tuning constants. One place for every number the rules use,
+// so a wave or a power-up can be rebalanced without touching the logic.
+export const STEP = 1 / 60;
+export const FIELD = { width: 960, height: 640 };
+export const HUD_HEIGHT = 56;
+export const LIVES = 3;
+export const BEST_KEY = 'neon-breaker.best';
 
-export const CONFIG = {
-  // Playfield (logical pixels; the canvas scales to the window).
-  width: 960,
-  height: 600,
+// The paddle the player steers with mouse or arrow keys.
+export const PADDLE = {
+  width: 112,
+  wideWidth: 168,
+  height: 14,
+  y: 596,
+  speed: 620, // px/s under keys; the mouse sets the position directly
+  wideSeconds: 12,
+  laserSeconds: 9,
+};
 
-  // The salvage tug.
-  playerRadius: 16,
-  playerThrust: 900, // px/s^2 of acceleration while a key is held
-  playerMaxSpeed: 340, // px/s
-  playerDrag: 2.6, // velocity damping per second
-  playerTurnRate: 0, // the tug always faces its aim; no turn rate needed
-  magnetRadius: 110, // pods closer than this drift toward the tug
-  magnetPull: 260, // px/s^2 pull on pods inside the magnet radius
-  fireCooldown: 0.22, // seconds between harpoon bolts
-  boltSpeed: 620,
-  boltRadius: 5,
-  boltLife: 0.9, // seconds before a bolt fizzles
+// The ball: served stuck to the paddle, launched on Space / click.
+export const BALL = {
+  radius: 8,
+  baseSpeed: 430,
+  speedPerWave: 26,
+  maxSpeed: 720,
+  maxBalls: 3,
+};
 
-  // Lives and mercy.
-  livesStart: 3,
-  invulnerableSeconds: 2.2, // flashing mercy time after a hit
-  respawnPause: 0.9, // frozen beat after losing a life
+// The brick wall: 10 columns, rows grow with the wave, top rows are tougher.
+export const BRICKS = {
+  cols: 10,
+  rows: 6,
+  width: 84,
+  height: 24,
+  gap: 6,
+  top: 84,
+  left: 30,
+};
 
-  // Asteroids.
-  asteroidBaseSpeed: 55, // slowest drift at wave 1
-  asteroidSpeedPerWave: 9, // extra speed each wave
-  asteroidSpin: 2.4, // max radians per second of tumble
-  asteroidRadiusMin: 14,
-  asteroidRadiusMax: 46,
-  asteroidSpawnMargin: 60, // spawned this far outside the playfield edge
-  nearMissRadius: 46, // passing inside this ring (without touching) pays
-  nearMissPoints: 25,
+// Points: a brick pays its row value times the combo multiplier; clearing a
+// wave pays a bonus. The multiplier climbs one step per 5 combo hits, to x5.
+export const SCORE = {
+  rowPoints: [50, 50, 40, 40, 30, 30, 20, 20],
+  toughBonus: 25,
+  waveBonus: 500,
+  laserBrick: 25,
+  maxMultiplier: 5,
+};
 
-  // Cargo pods.
-  podRadius: 13,
-  podPoints: 50,
-  goldenPodPoints: 150,
-  goldenPodChance: 0.18, // share of pods that are golden
-  podDrift: 24, // gentle drift speed of a pod
-  comboWindow: 3.0, // seconds between grabs to keep the combo alive
-  comboMax: 5, // multiplier caps at x5
-
-  // Waves.
-  podsPerWaveBase: 5, // wave 1 asks for 5 pods
-  podsPerWaveExtra: 1, // one more pod each wave
-  asteroidsPerWaveBase: 4, // wave 1 fields 4 asteroids
-  asteroidsPerWaveExtra: 2, // two more each wave
-  waveClearBonus: 200, // flat bonus for clearing a wave
-  waveClearBonusPerWave: 50, // extra bonus per wave number
-
-  // Scoring for shooting.
-  shootBigPoints: 40, // breaking a large asteroid
-  shootSmallPoints: 60, // breaking a small one (harder to hit)
-
-  // Juice.
-  shakeOnHit: 14, // screen shake pixels on losing a life
-  shakeOnShoot: 1.5,
-  particlesPerExplosion: 26,
-  floatingTextLife: 1.1, // seconds a score popup stays up
-
-  // Colours of the salvage yard.
-  colors: {
-    background: '#070a18',
-    star: '#cdd7ff',
-    tugHull: '#ffb02e',
-    tugTrim: '#2e6bff',
-    tugGlass: '#bfe8ff',
-    pod: '#39d98a',
-    podGold: '#ffd23e',
-    asteroid: '#8a7f72',
-    asteroidDark: '#5d5348',
-    bolt: '#7df9ff',
-    danger: '#ff4d5e',
-    text: '#eef2ff',
-    dim: '#8b93b8',
+// Falling power-ups: letter, colour, drop chance when a brick breaks.
+export const POWERUPS = {
+  fallSpeed: 150,
+  radius: 13,
+  kinds: {
+    W: { label: 'WIDE', color: '#37e0a0', chance: 0.16 },
+    M: { label: 'MULTI', color: '#ff9f43', chance: 0.14 },
+    L: { label: 'LASER', color: '#ff5d73', chance: 0.14 },
+    S: { label: 'SLOW', color: '#4fc3f7', chance: 0.12 },
+    '+': { label: '1UP', color: '#f2e14c', chance: 0.04 },
   },
 };
+
+// Laser bolts the paddle fires while the laser power-up lasts.
+export const LASER = { width: 5, height: 18, speed: 760, cooldown: 0.22 };
+
+// Neon palette, one colour per brick row (top row first).
+export const ROW_COLORS = ['#ff5d73', '#ff9f43', '#f2e14c', '#37e0a0', '#4fc3f7', '#a06bff', '#ff7ad9', '#7dff6a'];
+
+export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';

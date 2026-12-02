@@ -1,424 +1,340 @@
-// render.js — everything STAR SALVAGE shows.
-// One job: draw the world the world.js state describes. No rules live here,
-// no state changes: the same state always draws the same frame, which is
-// what makes the screenshot states deterministic.
+// The painter: one canvas, a fixed 960x640 field scaled to the window, neon
+// bricks and paddle, particles, the HUD (score top centre, wave beside it,
+// lives as hearts top right) and the title / pause / game-over overlays.
+import { BALL, FIELD, FONT, HUD_HEIGHT, LASER, PADDLE, POWERUPS } from './config.js';
 
-import { CONFIG } from './config.js';
-import { STATES } from './world.js';
+export const SCREEN_TITLE = 'title';
+export const SCREEN_PLAY = 'play';
+export const SCREEN_PAUSED = 'paused';
+export const SCREEN_OVER = 'over';
 
-const TAU = Math.PI * 2;
-
-function circle(ctx, x, y, r) {
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, TAU);
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-
-function drawStars(ctx, world) {
-  for (const s of world.stars) {
-    const tw = 0.45 + 0.55 * Math.abs(Math.sin(world.time * s.speed + s.twinkle));
-    ctx.globalAlpha = tw * 0.9;
-    ctx.fillStyle = CONFIG.colors.star;
-    circle(ctx, s.x, s.y, s.r);
+function hearts(ctx, lives, x, y) {
+  ctx.save();
+  ctx.fillStyle = '#ff5d73';
+  ctx.shadowColor = '#ff5d73';
+  ctx.shadowBlur = 10;
+  for (let i = 0; i < lives; i += 1) {
+    const hx = x + i * 26;
+    ctx.beginPath();
+    ctx.moveTo(hx + 8, y + 6);
+    ctx.bezierCurveTo(hx + 8, y, hx, y, hx, y + 5);
+    ctx.bezierCurveTo(hx, y + 11, hx + 8, y + 15, hx + 8, y + 18);
+    ctx.bezierCurveTo(hx + 8, y + 15, hx + 16, y + 11, hx + 16, y + 5);
+    ctx.bezierCurveTo(hx + 16, y, hx + 8, y, hx + 8, y + 6);
     ctx.fill();
   }
-  ctx.globalAlpha = 1;
+  ctx.restore();
 }
 
-function drawPods(ctx, world) {
-  for (const pod of world.pods) {
-    const bob = Math.sin(pod.bob) * 2;
-    const x = pod.x;
-    const y = pod.y + bob;
-    // Glow ring so pods read at a glance against the dark field.
-    ctx.globalAlpha = 0.22;
-    ctx.fillStyle = pod.golden ? CONFIG.colors.podGold : CONFIG.colors.pod;
-    circle(ctx, x, y, pod.radius + 7);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    // The pod itself: a hexagonal cargo canister.
+function drawPanel(ctx, x, y, w, h) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8, 12, 24, 0.82)';
+  ctx.strokeStyle = 'rgba(79, 195, 247, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.shadowColor = '#4fc3f7';
+  ctx.shadowBlur = 18;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 14);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function centreText(ctx, text, y, size, color, glow) {
+  ctx.save();
+  ctx.font = `800 ${size}px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  if (glow) {
+    ctx.shadowColor = glow;
+    ctx.shadowBlur = 16;
+  }
+  ctx.fillText(text, FIELD.width / 2, y);
+  ctx.restore();
+}
+
+export function createRenderer(canvas) {
+  const ctx = canvas.getContext('2d');
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(canvas.clientWidth * dpr);
+    canvas.height = Math.floor(canvas.clientHeight * dpr);
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  function drawBackground(t) {
+    const g = ctx.createLinearGradient(0, 0, 0, FIELD.height);
+    g.addColorStop(0, '#0b1026');
+    g.addColorStop(0.55, '#131a3a');
+    g.addColorStop(1, '#0a0d1d');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
+    // Faint starfield, drifting slowly with time.
     ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(pod.rot);
-    ctx.fillStyle = pod.golden ? CONFIG.colors.podGold : CONFIG.colors.pod;
-    ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * TAU;
-      const px = Math.cos(a) * pod.radius;
-      const py = Math.sin(a) * pod.radius;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    for (let i = 0; i < 46; i += 1) {
+      const sx = (i * 173 + 41) % FIELD.width;
+      const sy = ((i * 97 + 13) % FIELD.height + t * (4 + (i % 5))) % FIELD.height;
+      ctx.globalAlpha = 0.12 + ((i * 7) % 10) / 40;
+      ctx.fillRect(sx, sy, 2, 2);
     }
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(7,10,24,0.85)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    // Cargo bands.
-    ctx.strokeStyle = 'rgba(7,10,24,0.55)';
+    ctx.restore();
+    // Horizon grid glow at the bottom of the field.
+    ctx.save();
+    ctx.strokeStyle = 'rgba(79, 195, 247, 0.14)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x <= FIELD.width; x += 60) {
+      ctx.beginPath();
+      ctx.moveTo(x, FIELD.height - 46);
+      ctx.lineTo(FIELD.width / 2 + (x - FIELD.width / 2) * 0.4, FIELD.height);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawHud(s, best) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(6, 9, 20, 0.85)';
+    ctx.fillRect(0, 0, FIELD.width, HUD_HEIGHT);
+    ctx.strokeStyle = 'rgba(79, 195, 247, 0.4)';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(-pod.radius * 0.6, 0);
-    ctx.lineTo(pod.radius * 0.6, 0);
+    ctx.moveTo(0, HUD_HEIGHT);
+    ctx.lineTo(FIELD.width, HUD_HEIGHT);
     ctx.stroke();
+    ctx.textBaseline = 'middle';
+    // Score, top centre, big.
+    ctx.font = `800 30px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = '#4fc3f7';
+    ctx.shadowBlur = 12;
+    ctx.fillText(`SCORE ${String(s.score).padStart(6, '0')}`, FIELD.width / 2, 26);
+    ctx.shadowBlur = 0;
+    // Wave, left.
+    ctx.font = `700 20px ${FONT}`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f2e14c';
+    ctx.fillText(`WAVE ${s.wave}`, 20, 26);
+    // Combo multiplier, under the wave.
+    if (s.multiplier > 1) {
+      ctx.fillStyle = '#ff9f43';
+      ctx.font = `700 15px ${FONT}`;
+      ctx.fillText(`COMBO x${s.multiplier}`, 20, 46);
+    }
+    // Best, right of centre-left? Keep best small under the score.
+    ctx.font = `600 13px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#8b93a3';
+    ctx.fillText(`BEST ${best}`, FIELD.width / 2, 48);
+    // Lives as hearts, top right corner.
+    hearts(ctx, s.lives, FIELD.width - 24 - Math.max(s.lives, 1) * 26, 14);
+    ctx.font = `700 13px ${FONT}`;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#8b93a3';
+    ctx.fillText('LIVES', FIELD.width - 24 - Math.max(s.lives, 1) * 26 - 8, 26);
     ctx.restore();
-    // Golden pods get a star mark.
-    if (pod.golden) {
-      ctx.fillStyle = '#7a5b00';
-      ctx.font = 'bold 13px sans-serif';
+  }
+
+  function drawBricks(s) {
+    for (const b of s.bricks) {
+      if (!b.alive) continue;
+      ctx.save();
+      ctx.fillStyle = b.color;
+      ctx.globalAlpha = b.maxHp > 1 && b.hp === 1 ? 0.55 : 1;
+      ctx.shadowColor = b.color;
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.roundRect(b.x, b.y, b.w, b.h, 5);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fillRect(b.x + 3, b.y + 3, b.w - 6, 5);
+      if (b.maxHp > 1) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(b.x + 2, b.y + 2, b.w - 4, b.h - 4, 4);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawPaddle(s) {
+    const p = s.paddle;
+    ctx.save();
+    const g = ctx.createLinearGradient(p.x, 0, p.x + p.width, 0);
+    g.addColorStop(0, '#4fc3f7');
+    g.addColorStop(0.5, '#a06bff');
+    g.addColorStop(1, '#ff7ad9');
+    ctx.fillStyle = g;
+    ctx.shadowColor = '#a06bff';
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.roundRect(p.x, PADDLE.y, p.width, PADDLE.height, 7);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillRect(p.x + 6, PADDLE.y + 2, p.width - 12, 3);
+    // Laser cannons while the laser power-up lasts.
+    if (s.time < p.laserUntil) {
+      ctx.fillStyle = '#ff5d73';
+      ctx.fillRect(p.x + 10, PADDLE.y - 8, 8, 8);
+      ctx.fillRect(p.x + p.width - 18, PADDLE.y - 8, 8, 8);
+    }
+    ctx.restore();
+  }
+
+  function drawBalls(s) {
+    for (const b of s.balls) {
+      ctx.save();
+      ctx.fillStyle = '#ffffff';
+      ctx.shadowColor = '#4fc3f7';
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, BALL.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#bfe9ff';
+      ctx.beginPath();
+      ctx.arc(b.x - 2.5, b.y - 2.5, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawPowerups(s) {
+    for (const up of s.powerups) {
+      const def = POWERUPS.kinds[up.kind];
+      if (!def) continue;
+      ctx.save();
+      ctx.translate(up.x, up.y);
+      ctx.fillStyle = def.color;
+      ctx.shadowColor = def.color;
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(0, 0, POWERUPS.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#10131f';
+      ctx.font = `800 15px ${FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('★', x, y + 0.5);
+      ctx.fillText(up.kind, 0, 1);
+      ctx.restore();
     }
   }
-}
 
-function drawAsteroids(ctx, world) {
-  for (const rock of world.asteroids) {
+  function drawBolts(s) {
     ctx.save();
-    ctx.translate(rock.x, rock.y);
-    ctx.rotate(rock.rot);
-    ctx.beginPath();
-    for (let i = 0; i < rock.crags.length; i++) {
-      const a = (i / rock.crags.length) * TAU;
-      const r = rock.radius * rock.crags[i];
-      const px = Math.cos(a) * r;
-      const py = Math.sin(a) * r;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+    ctx.fillStyle = '#ffe14c';
+    ctx.shadowColor = '#ffe14c';
+    ctx.shadowBlur = 10;
+    for (const bolt of s.bolts) {
+      ctx.beginPath();
+      ctx.roundRect(bolt.x, bolt.y, LASER.width, LASER.height, 2);
+      ctx.fill();
     }
-    ctx.closePath();
-    ctx.fillStyle = CONFIG.colors.asteroid;
-    ctx.fill();
-    ctx.strokeStyle = CONFIG.colors.asteroidDark;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    // Craters: two dark pits so the rock reads as rock, not a blob.
-    ctx.fillStyle = CONFIG.colors.asteroidDark;
-    circle(ctx, -rock.radius * 0.3, -rock.radius * 0.15, rock.radius * 0.22);
-    ctx.fill();
-    circle(ctx, rock.radius * 0.35, rock.radius * 0.3, rock.radius * 0.16);
-    ctx.fill();
     ctx.restore();
-    // Big rocks carry a faint red rim: the nearest threat stays visible.
-    if (rock.big) {
-      ctx.globalAlpha = 0.35;
-      ctx.strokeStyle = CONFIG.colors.danger;
-      ctx.lineWidth = 1.5;
-      circle(ctx, rock.x, rock.y, rock.radius + 2);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
+  }
+
+  function drawEffects(s) {
+    for (const pt of s.particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+      ctx.fillStyle = pt.color;
+      ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+      ctx.restore();
     }
-  }
-}
-
-function drawBolts(ctx, world) {
-  for (const bolt of world.bolts) {
-    ctx.strokeStyle = CONFIG.colors.bolt;
-    ctx.lineWidth = 3;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(bolt.x - bolt.vx * 0.03, bolt.y - bolt.vy * 0.03);
-    ctx.lineTo(bolt.x, bolt.y);
-    ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    circle(ctx, bolt.x, bolt.y, 2.5);
-    ctx.fill();
-  }
-}
-
-function drawParticles(ctx, world) {
-  for (const pt of world.particles) {
-    ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
-    ctx.fillStyle = pt.color;
-    circle(ctx, pt.x, pt.y, pt.radius);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-}
-
-function drawPlayer(ctx, world) {
-  const p = world.player;
-  // No tug on the title screen (it would poke out from behind the panel)
-  // and none after game over (the wreck is particles, not a ship).
-  if (world.state === STATES.OVER || world.state === STATES.TITLE) return;
-  // Mercy flashing: blink while invulnerable.
-  if (p.invulnerable > 0 && Math.floor(world.time * 12) % 2 === 0) return;
-
-  // Engine trail.
-  for (let i = 0; i < p.trail.length; i++) {
-    const t = p.trail[i];
-    ctx.globalAlpha = 0.25 * (1 - i / p.trail.length);
-    ctx.fillStyle = CONFIG.colors.tugHull;
-    circle(ctx, t.x, t.y, p.radius * 0.5 * (1 - i / p.trail.length));
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-
-  ctx.save();
-  ctx.translate(p.x, p.y);
-  ctx.rotate(p.aim);
-  // Engine flame while thrusting.
-  if (p.thrusting) {
-    ctx.fillStyle = '#ff7a2e';
-    ctx.beginPath();
-    ctx.moveTo(-p.radius - 2, -5);
-    ctx.lineTo(-p.radius - 14 - Math.random() * 6, 0);
-    ctx.lineTo(-p.radius - 2, 5);
-    ctx.closePath();
-    ctx.fill();
-  }
-  // Hull: a stubby hauler with a grapple claw at the nose.
-  ctx.fillStyle = CONFIG.colors.tugHull;
-  ctx.beginPath();
-  ctx.moveTo(p.radius + 10, 0);
-  ctx.lineTo(p.radius * 0.4, -p.radius * 0.75);
-  ctx.lineTo(-p.radius * 0.8, -p.radius * 0.6);
-  ctx.lineTo(-p.radius, 0);
-  ctx.lineTo(-p.radius * 0.8, p.radius * 0.6);
-  ctx.lineTo(p.radius * 0.4, p.radius * 0.75);
-  ctx.closePath();
-  ctx.fill();
-  ctx.strokeStyle = CONFIG.colors.tugTrim;
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
-  // Cockpit glass.
-  ctx.fillStyle = CONFIG.colors.tugGlass;
-  circle(ctx, p.radius * 0.25, 0, 6);
-  ctx.fill();
-  // Grapple claw prongs at the nose.
-  ctx.strokeStyle = CONFIG.colors.tugTrim;
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(p.radius + 8, -4);
-  ctx.lineTo(p.radius + 16, -8);
-  ctx.moveTo(p.radius + 8, 4);
-  ctx.lineTo(p.radius + 16, 8);
-  ctx.stroke();
-  ctx.restore();
-
-  // Magnet ring: shows the grab radius while pods are near.
-  ctx.globalAlpha = 0.12;
-  ctx.strokeStyle = CONFIG.colors.pod;
-  ctx.lineWidth = 1.5;
-  circle(ctx, p.x, p.y, CONFIG.magnetRadius);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-}
-
-function drawFloats(ctx, world) {
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  for (const f of world.floats) {
-    ctx.globalAlpha = Math.max(0, f.life / f.maxLife);
-    ctx.font = 'bold 17px sans-serif';
-    ctx.fillStyle = f.color;
-    ctx.fillText(f.text, f.x, f.y);
-  }
-  ctx.globalAlpha = 1;
-}
-
-function drawHud(ctx, world) {
-  const W = CONFIG.width;
-  ctx.textBaseline = 'top';
-
-  // Lives: little tugs in the top-left corner.
-  ctx.textAlign = 'left';
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = 'bold 13px sans-serif';
-  ctx.fillText('LIVES', 16, 12);
-  for (let i = 0; i < world.lives; i++) {
-    const x = 24 + i * 30;
-    const y = 44;
-    ctx.fillStyle = CONFIG.colors.tugHull;
-    ctx.beginPath();
-    ctx.moveTo(x + 9, y);
-    ctx.lineTo(x - 5, y - 6);
-    ctx.lineTo(x - 8, y);
-    ctx.lineTo(x - 5, y + 6);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  // Score: big, top centre.
-  ctx.textAlign = 'center';
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = 'bold 30px sans-serif';
-  ctx.fillText(String(world.score).padStart(6, '0'), W / 2, 8);
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = 'bold 12px sans-serif';
-  ctx.fillText('SCORE', W / 2, 40);
-
-  // Combo meter under the score.
-  if (world.combo > 1) {
-    ctx.fillStyle = CONFIG.colors.podGold;
-    ctx.font = 'bold 16px sans-serif';
-    ctx.fillText(`COMBO x${world.combo}`, W / 2, 58);
-    ctx.fillStyle = 'rgba(255,210,62,0.35)';
-    const bw = 90;
-    ctx.fillRect(W / 2 - bw / 2, 78, bw, 4);
-    ctx.fillStyle = CONFIG.colors.podGold;
-    ctx.fillRect(W / 2 - bw / 2, 78, bw * (world.comboTimer / CONFIG.comboWindow), 4);
-  }
-
-  // Wave: top-right corner.
-  ctx.textAlign = 'right';
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = 'bold 13px sans-serif';
-  ctx.fillText('WAVE', W - 16, 12);
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = 'bold 26px sans-serif';
-  ctx.fillText(String(world.wave), W - 16, 28);
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = 'bold 12px sans-serif';
-  ctx.fillText(`PODS LEFT ${world.podsLeft}`, W - 16, 58);
-
-  // Centre banner (wave announcements).
-  if (world.bannerTimer > 0 && world.banner !== '') {
-    ctx.globalAlpha = Math.min(1, world.bannerTimer);
+    ctx.save();
+    ctx.font = `800 15px ${FONT}`;
     ctx.textAlign = 'center';
-    ctx.font = 'bold 44px sans-serif';
-    ctx.fillStyle = CONFIG.colors.text;
-    ctx.fillText(world.banner, W / 2, CONFIG.height / 2 - 90);
-    ctx.globalAlpha = 1;
+    ctx.textBaseline = 'middle';
+    for (const f of s.floats) {
+      ctx.globalAlpha = Math.max(0, f.life / 0.9);
+      ctx.fillStyle = f.color;
+      ctx.fillText(f.text, f.x, f.y);
+    }
+    ctx.restore();
   }
-}
 
-function panel(ctx, x, y, w, h) {
-  ctx.fillStyle = 'rgba(7,10,24,0.82)';
-  roundRect(ctx, x, y, w, h, 14);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(205,215,255,0.35)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-}
-
-function drawTitle(ctx, world) {
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  panel(ctx, CONFIG.width / 2 - 330, 92, 660, 400);
-  ctx.fillStyle = CONFIG.colors.podGold;
-  ctx.font = 'bold 54px sans-serif';
-  ctx.fillText('STAR SALVAGE', CONFIG.width / 2, 150);
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = '20px sans-serif';
-  ctx.fillText('Pilot a salvage tug through the debris field.', CONFIG.width / 2, 196);
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = '16px sans-serif';
-  ctx.fillText('Grab cargo pods. Dodge the rocks — or blast them.', CONFIG.width / 2, 224);
-  ctx.fillText('Near misses pay. Fast grabs build a combo up to x5.', CONFIG.width / 2, 248);
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = 'bold 16px sans-serif';
-  ctx.fillText('WASD / ARROWS — fly      MOUSE — aim      CLICK / SPACE — fire harpoon', CONFIG.width / 2, 300);
-  ctx.fillText('P — pause      R — restart', CONFIG.width / 2, 328);
-  ctx.fillStyle = CONFIG.colors.podGold;
-  ctx.font = 'bold 22px sans-serif';
-  const blink = 0.6 + 0.4 * Math.sin(world.time * 4);
-  ctx.globalAlpha = blink;
-  ctx.fillText('CLICK OR PRESS ENTER TO LAUNCH', CONFIG.width / 2, 392);
-  ctx.globalAlpha = 1;
-  if (world.best > 0) {
-    ctx.fillStyle = CONFIG.colors.dim;
-    ctx.font = '15px sans-serif';
-    ctx.fillText(`BEST SALVAGE THIS SESSION: ${world.best}`, CONFIG.width / 2, 440);
+  function drawTitle(s, best) {
+    drawPanel(ctx, 180, 150, 600, 330);
+    centreText(ctx, 'NEON BREAKER', 205, 52, '#ffffff', '#a06bff');
+    centreText(ctx, 'SMASH THE WALL. CATCH THE POWER-UPS.', 255, 17, '#4fc3f7', null);
+    ctx.save();
+    ctx.font = `600 17px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#dfe6f2';
+    ctx.fillText('Move: mouse or ← → arrow keys', FIELD.width / 2, 300);
+    ctx.fillText('Launch ball & fire laser: Space or click', FIELD.width / 2, 328);
+    ctx.fillText('Pause: P or Esc — Restart: R', FIELD.width / 2, 356);
+    ctx.fillStyle = '#ff9f43';
+    ctx.font = `700 17px ${FONT}`;
+    ctx.fillText('W wide  •  M multi-ball  •  L laser  •  S slow  •  + extra life', FIELD.width / 2, 396);
+    ctx.fillStyle = '#8b93a3';
+    ctx.font = `600 15px ${FONT}`;
+    if (best > 0) ctx.fillText(`BEST SCORE ${best}`, FIELD.width / 2, 432);
+    ctx.restore();
+    centreText(ctx, 'PRESS SPACE OR CLICK TO PLAY', 512, 22, '#f2e14c', '#f2e14c');
   }
-  // Mini tug + pod + rock tableau under the panel.
-  ctx.fillStyle = CONFIG.colors.tugHull;
-  ctx.beginPath();
-  ctx.moveTo(430, 540);
-  ctx.lineTo(414, 530);
-  ctx.lineTo(410, 540);
-  ctx.lineTo(414, 550);
-  ctx.closePath();
-  ctx.fill();
-}
 
-function drawPaused(ctx, world) {
-  ctx.fillStyle = 'rgba(7,10,24,0.6)';
-  ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = 'bold 44px sans-serif';
-  ctx.fillText('PAUSED', CONFIG.width / 2, CONFIG.height / 2 - 20);
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = '18px sans-serif';
-  ctx.fillText('P or click to keep salvaging', CONFIG.width / 2, CONFIG.height / 2 + 24);
-}
-
-function drawGameOver(ctx, world) {
-  ctx.fillStyle = 'rgba(7,10,24,0.72)';
-  ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  panel(ctx, CONFIG.width / 2 - 300, 110, 600, 360);
-  ctx.fillStyle = CONFIG.colors.danger;
-  ctx.font = 'bold 50px sans-serif';
-  ctx.fillText('GAME OVER', CONFIG.width / 2, 168);
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = '18px sans-serif';
-  ctx.fillText(world.deathReason || 'The debris field claims another tug.', CONFIG.width / 2, 214);
-  ctx.fillStyle = CONFIG.colors.dim;
-  ctx.font = 'bold 14px sans-serif';
-  ctx.fillText('FINAL SCORE', CONFIG.width / 2, 262);
-  ctx.fillStyle = CONFIG.colors.podGold;
-  ctx.font = 'bold 58px sans-serif';
-  ctx.fillText(String(world.score), CONFIG.width / 2, 312);
-  ctx.fillStyle = CONFIG.colors.text;
-  ctx.font = '18px sans-serif';
-  ctx.fillText(`WAVE ${world.wave}  •  BEST ${Math.max(world.best, world.score)}`, CONFIG.width / 2, 366);
-  const blink = 0.6 + 0.4 * Math.sin(world.time * 4);
-  ctx.globalAlpha = blink;
-  ctx.fillStyle = CONFIG.colors.podGold;
-  ctx.font = 'bold 20px sans-serif';
-  ctx.fillText('PRESS R OR CLICK TO FLY AGAIN', CONFIG.width / 2, 424);
-  ctx.globalAlpha = 1;
-}
-
-// ---- the frame ----------------------------------------------------------
-export function render(ctx, world) {
-  ctx.save();
-  // Screen shake: offset the whole scene by a decaying random jitter.
-  if (world.shake > 0) {
-    const s = world.shake;
-    ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+  function drawPaused() {
+    drawPanel(ctx, 300, 240, 360, 130);
+    centreText(ctx, 'PAUSED', 285, 36, '#ffffff', '#4fc3f7');
+    centreText(ctx, 'Press P or click to resume', 335, 16, '#8b93a3', null);
   }
-  // Deep-space backdrop.
-  ctx.fillStyle = CONFIG.colors.background;
-  ctx.fillRect(-20, -20, CONFIG.width + 40, CONFIG.height + 40);
-  // A faint nebula wash so the field is not flat black.
-  const neb = ctx.createRadialGradient(720, 130, 40, 720, 130, 420);
-  neb.addColorStop(0, 'rgba(46,107,255,0.16)');
-  neb.addColorStop(1, 'rgba(46,107,255,0)');
-  ctx.fillStyle = neb;
-  ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
-  const neb2 = ctx.createRadialGradient(180, 480, 30, 180, 480, 380);
-  neb2.addColorStop(0, 'rgba(255,178,46,0.10)');
-  neb2.addColorStop(1, 'rgba(255,178,46,0)');
-  ctx.fillStyle = neb2;
-  ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
 
-  drawStars(ctx, world);
-  drawPods(ctx, world);
-  drawAsteroids(ctx, world);
-  drawBolts(ctx, world);
-  drawParticles(ctx, world);
-  drawPlayer(ctx, world);
-  drawFloats(ctx, world);
-  ctx.restore();
+  function drawOver(s, best) {
+    drawPanel(ctx, 210, 170, 540, 300);
+    centreText(ctx, 'GAME OVER', 225, 52, '#ff5d73', '#ff5d73');
+    centreText(ctx, `FINAL SCORE  ${s.score}`, 295, 30, '#ffffff', '#4fc3f7');
+    centreText(ctx, `WAVE REACHED  ${s.wave}`, 335, 20, '#f2e14c', null);
+    centreText(ctx, best > 0 ? `BEST  ${best}` : 'NO BEST YET — PLAY AGAIN!', 372, 18, '#8b93a3', null);
+    centreText(ctx, 'PRESS R OR CLICK TO PLAY AGAIN', 430, 20, '#f2e14c', '#f2e14c');
+  }
 
-  // HUD and screens draw unshaken, on top.
-  if (world.state !== STATES.TITLE) drawHud(ctx, world);
-  if (world.state === STATES.TITLE) drawTitle(ctx, world);
-  if (world.state === STATES.PAUSED) drawPaused(ctx, world);
-  if (world.state === STATES.OVER) drawGameOver(ctx, world);
+  function drawBanner(s) {
+    if (!s.banner || s.time > s.bannerUntil) return;
+    ctx.save();
+    ctx.font = `800 44px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = '#ff7ad9';
+    ctx.shadowBlur = 24;
+    ctx.globalAlpha = 0.95;
+    ctx.fillText(s.banner, FIELD.width / 2, 330);
+    ctx.restore();
+  }
+
+  function draw(s, screen, best) {
+    const scale = Math.min(canvas.width / FIELD.width, canvas.height / FIELD.height);
+    const ox = (canvas.width - FIELD.width * scale) / 2;
+    const oy = (canvas.height - FIELD.height * scale) / 2;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#05070f';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const sx = s.shake ? (Math.random() - 0.5) * s.shake : 0;
+    const sy = s.shake ? (Math.random() - 0.5) * s.shake : 0;
+    ctx.setTransform(scale, 0, 0, scale, ox + sx * scale, oy + sy * scale);
+    drawBackground(s.time);
+    drawBricks(s);
+    drawPowerups(s);
+    drawBolts(s);
+    drawPaddle(s);
+    drawBalls(s);
+    drawEffects(s);
+    drawHud(s, best);
+    if (screen === SCREEN_TITLE) drawTitle(s, best);
+    else if (screen === SCREEN_PAUSED) drawPaused();
+    else if (screen === SCREEN_OVER) drawOver(s, best);
+    else if (s.banner) drawBanner(s);
+  }
+
+  return { draw, resize };
 }

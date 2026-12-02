@@ -1,132 +1,107 @@
-// audio.js — every sound in STAR SALVAGE, synthesised live with WebAudio.
-// No audio files, no network: each effect is a small oscillator/noise recipe.
-// The context is created lazily on the first user gesture (browsers block
-// audio before one), and every call is guarded so a missing context —
-// screenshots, headless runs — can never break the game.
-
+// All sound is synthesized with WebAudio — short oscillator blips, no audio
+// files, no network. The context is created on the first user gesture (a
+// browser rule), so every method below is a no-op until then. A quiet bass
+// line loops under play; it is scheduled a bar ahead, never with setInterval.
 export function createAudio() {
   let ctx = null;
   let master = null;
-  let muted = false;
+  let musicTimer = null;
+  let nextNoteTime = 0;
+  let noteIndex = 0;
+  // A minor-key bass walk, one note per beat at 112 BPM.
+  const BASS = [110, 0, 130.81, 0, 98, 0, 146.83, 0, 110, 0, 130.81, 0, 164.81, 146.83, 130.81, 98];
+  const BEAT = 60 / 112;
 
   function ensure() {
-    if (ctx !== null) return ctx;
+    if (ctx) return true;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
+      const AC = window.AudioContext ?? window.webkitAudioContext;
+      if (!AC) return false;
       ctx = new AC();
       master = ctx.createGain();
       master.gain.value = 0.35;
       master.connect(ctx.destination);
-    } catch (err) {
-      ctx = null;
+    } catch {
+      return false;
     }
-    return ctx;
+    return true;
   }
 
-  // Resume (and create) the context from a user gesture.
+  /** Call from any click / key press so sound is allowed afterwards. */
   function unlock() {
-    const c = ensure();
-    if (c !== null && c.state === 'suspended') c.resume().catch(() => {});
+    if (ensure() && ctx.state === 'suspended') ctx.resume().catch(() => {});
   }
 
-  // A short oscillator blip: frequency slides from `from` to `to`.
-  function blip({ type = 'sine', from = 440, to = 440, duration = 0.12, volume = 0.5, when = 0 }) {
-    const c = ensure();
-    if (c === null || master === null || muted) return;
-    try {
-      const t0 = c.currentTime + when;
-      const osc = c.createOscillator();
-      const gain = c.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(from, t0);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(1, to), t0 + duration);
-      gain.gain.setValueAtTime(volume, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + duration);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start(t0);
-      osc.stop(t0 + duration + 0.02);
-    } catch (err) {
-      /* a failed blip must never stop the game */
-    }
+  function tone(freq, dur, type, vol, slideTo) {
+    if (!ensure() || ctx.state !== 'playing') return;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    gain.gain.setValueAtTime(vol, t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
   }
 
-  // Filtered noise burst: the crunch of an explosion or a rock splitting.
-  function noise({ duration = 0.3, volume = 0.5, lowpass = 1200, when = 0 }) {
-    const c = ensure();
-    if (c === null || master === null || muted) return;
-    try {
-      const t0 = c.currentTime + when;
-      const len = Math.max(1, Math.floor(c.sampleRate * duration));
-      const buffer = c.createBuffer(1, len, c.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-      const src = c.createBufferSource();
-      src.buffer = buffer;
-      const filter = c.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = lowpass;
-      const gain = c.createGain();
-      gain.gain.setValueAtTime(volume, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + duration);
-      src.connect(filter);
-      filter.connect(gain);
-      gain.connect(master);
-      src.start(t0);
-    } catch (err) {
-      /* a failed burst must never stop the game */
+  function scheduleBass() {
+    if (!ctx) return;
+    while (nextNoteTime < ctx.currentTime + 0.4) {
+      const freq = BASS[noteIndex % BASS.length];
+      if (freq > 0) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, nextNoteTime);
+        gain.gain.linearRampToValueAtTime(0.07, nextNoteTime + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, nextNoteTime + BEAT * 0.95);
+        osc.connect(gain);
+        gain.connect(master);
+        osc.start(nextNoteTime);
+        osc.stop(nextNoteTime + BEAT);
+      }
+      nextNoteTime += BEAT;
+      noteIndex += 1;
     }
   }
 
   return {
     unlock,
-    toggleMute() {
-      muted = !muted;
-      return muted;
+    paddle() { tone(220, 0.07, 'square', 0.12, 330); },
+    wall() { tone(160, 0.05, 'square', 0.07); },
+    /** Pitch climbs with the combo, so a hot streak sounds hot. */
+    brick(combo) {
+      const step = Math.min(combo, 12);
+      tone(440 * Math.pow(1.0595, step), 0.09, 'sine', 0.16, 660 * Math.pow(1.0595, step));
     },
-    get muted() {
-      return muted;
+    laser() { tone(880, 0.08, 'sawtooth', 0.1, 220); },
+    power() {
+      tone(523, 0.09, 'sine', 0.15);
+      setTimeout(() => tone(784, 0.12, 'sine', 0.15), 70);
     },
-    // Harpoon launch: a short bright zap.
-    shoot() {
-      blip({ type: 'square', from: 880, to: 220, duration: 0.09, volume: 0.25 });
+    life() { tone(660, 0.3, 'sine', 0.16, 110); },
+    wave() {
+      [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.14, 'triangle', 0.15), i * 90));
     },
-    // Cargo grabbed: a warm two-note chime, higher with the combo.
-    pickup(combo = 1) {
-      const base = 520 + Math.min(combo, 5) * 60;
-      blip({ type: 'sine', from: base, to: base, duration: 0.1, volume: 0.4 });
-      blip({ type: 'sine', from: base * 1.5, to: base * 1.5, duration: 0.14, volume: 0.35, when: 0.07 });
+    over() {
+      [392, 330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.25, 'triangle', 0.16), i * 160));
     },
-    // Golden pod: a little arpeggio.
-    golden() {
-      [660, 880, 1320].forEach((f, i) => blip({ type: 'triangle', from: f, to: f, duration: 0.12, volume: 0.35, when: i * 0.06 }));
+    startMusic() {
+      if (!ensure() || musicTimer !== null) return;
+      nextNoteTime = ctx.currentTime + 0.05;
+      noteIndex = 0;
+      musicTimer = setInterval(scheduleBass, 120);
     },
-    // Rock split by a bolt: crunch plus a low thud.
-    rockBreak() {
-      noise({ duration: 0.22, volume: 0.4, lowpass: 900 });
-      blip({ type: 'sine', from: 160, to: 50, duration: 0.2, volume: 0.4 });
-    },
-    // Near miss: a quick rising whistle — the reward for flying close.
-    nearMiss() {
-      blip({ type: 'sine', from: 700, to: 1400, duration: 0.16, volume: 0.3 });
-    },
-    // Hull hit: a heavy boom and a falling tone.
-    explosion() {
-      noise({ duration: 0.5, volume: 0.7, lowpass: 700 });
-      blip({ type: 'sawtooth', from: 220, to: 40, duration: 0.45, volume: 0.5 });
-    },
-    // Wave cleared: a bright major climb.
-    waveClear() {
-      [523, 659, 784, 1047].forEach((f, i) => blip({ type: 'triangle', from: f, to: f, duration: 0.16, volume: 0.35, when: i * 0.09 }));
-    },
-    // Game over: three slow descending notes.
-    gameOver() {
-      [392, 311, 233].forEach((f, i) => blip({ type: 'triangle', from: f, to: f * 0.94, duration: 0.4, volume: 0.4, when: i * 0.22 }));
-    },
-    // Title start: a single hopeful ping.
-    start() {
-      blip({ type: 'sine', from: 440, to: 880, duration: 0.18, volume: 0.4 });
+    stopMusic() {
+      if (musicTimer !== null) {
+        clearInterval(musicTimer);
+        musicTimer = null;
+      }
     },
   };
 }
